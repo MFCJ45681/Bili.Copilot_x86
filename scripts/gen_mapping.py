@@ -39,13 +39,11 @@ def main():
         entries.append((inc, pkg))
 
     # De-duplicate by package path, keep first occurrence.
-    # Exclude leftover libVLC assets (reverted to mpv plugin).
+    # NOTE: libVLC assets are now the active playback engine and MUST be packaged.
     seen = set()
     unique = []
     for src, pkg in entries:
         if pkg in seen:
-            continue
-        if "libvlc" in pkg.lower() or "libvlc" in src.lower():
             continue
         seen.add(pkg)
         unique.append((src, pkg))

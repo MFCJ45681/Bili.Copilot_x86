@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net9.0-windows10.0.22621.0</TargetFramework>
@@ -351,10 +351,6 @@
     <PackageReference Include="Richasy.BiliKernel.Services.Search" />
     <PackageReference Include="Richasy.BiliKernel.Services.User" />
     <ProjectReference Include="..\BiliCopilot.PlayerEngine\BiliCopilot.PlayerEngine.csproj" />
-    <!-- MpvKernel playback engine (mpv) — direct refs so the runtime assemblies deploy with the empty facade project -->
-    <PackageReference Include="Richasy.MpvKernel" />
-    <PackageReference Include="Richasy.MpvKernel.Core" />
-    <PackageReference Include="Richasy.MpvKernel.Player" />
     <PackageReference Include="Richasy.WinUIKernel.AI" />
     <PackageReference Include="RichasyKernel.Core" />
     <PackageReference Include="Roman-Numerals" />
@@ -1011,6 +1007,17 @@
   <ItemGroup Condition="'$(Platform)' == 'ARM64'">
     <None Update="Assets\libmpv\arm64\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+  <!-- 32-bit libVLC runtime; only the x86 build ships it (this fork targets x86). -->
+  <ItemGroup Condition="'$(Platform)' == 'x86'">
+    <None Update="Assets\libvlc\x86\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+    <None Update="Assets\libvlc\x86\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </None>
   </ItemGroup>
   <ItemGroup Condition="'$(Platform)' == 'x86'">

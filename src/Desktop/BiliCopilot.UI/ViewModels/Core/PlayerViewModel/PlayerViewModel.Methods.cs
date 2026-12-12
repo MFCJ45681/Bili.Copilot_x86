@@ -1,4 +1,4 @@
-﻿// Copyright (c) Bili Copilot. All rights reserved.
+// Copyright (c) Bili Copilot. All rights reserved.
 
 using BiliCopilot.UI.Forms;
 using BiliCopilot.UI.Models;
@@ -68,27 +68,48 @@ public sealed partial class PlayerViewModel
             _smtc.ButtonPressed += OnSmtcButtonPressed;
             var gpuNames = AppToolkit.GetGpuNames();
             HasNvidiaGpu = gpuNames.Any(p => p.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase));
-            var mpvPath = SettingsToolkit.ReadLocalSetting(SettingNames.CustomLibmpvPath, string.Empty);
-            if (string.IsNullOrEmpty(mpvPath) || !File.Exists(mpvPath))
+            // The engine is libVLC now. A stale custom-libmpv override from 0.0.9.0 points at
+            // libmpv-2.dll and would make libVLC initialization fail (the player window would
+            // stay on "connecting" forever), so only accept a path that really is libvlc.dll.
+            var playerPath = SettingsToolkit.ReadLocalSetting(SettingNames.CustomLibmpvPath, string.Empty);
+            var isCustomLibVlc = !string.IsNullOrEmpty(playerPath)
+                && File.Exists(playerPath)
+                && string.Equals(Path.GetFileName(playerPath), "libvlc.dll", StringComparison.OrdinalIgnoreCase);
+            if (!isCustomLibVlc)
             {
+                if (!string.IsNullOrEmpty(playerPath))
+                {
+                    SettingsToolkit.DeleteLocalSetting(SettingNames.CustomLibmpvPath);
+                }
+
                 var architecture = RuntimeInformation.ProcessArchitecture;
                 var identifier = architecture == Architecture.Arm64 ? "arm64" : architecture == Architecture.X86 ? "x86" : "x64";
-                mpvPath = Path.Combine(Package.Current.InstalledPath, "Assets", "libmpv", identifier, "libmpv-2.dll");
+                playerPath = Path.Combine(Package.Current.InstalledPath, "Assets", "libvlc", identifier, "libvlc.dll");
             }
 
+            // libVLC has no mpv.conf support (SetConfigFileAsync is a no-op in the engine
+            // shim), so do not bootstrap an mpv config file just to read volume-max.
             var configPath = string.Empty;
             var decodeType = SettingsToolkit.ReadLocalSetting(SettingNames.PreferDecode, PreferDecodeType.Custom);
-            if (decodeType == PreferDecodeType.Custom)
-            {
-                configPath = await AppToolkit.EnsureMpvConfigExistAsync();
-            }
 
             var options = new MpvInitializeOptions
             {
                 UseConfig = false,
                 LoadScripts = true,
             };
-            Client = await MpvClient.CreateAsync(mpvPath, options, logger: logger);
+            try
+            {
+                Client = await MpvClient.CreateAsync(playerPath, options, logger: logger);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogError(ex, "创建播放引擎失败: {Path}", playerPath);
+                ErrorMessage = ex.Message;
+                IsConnecting = false;
+                IsEnd = true;
+                return;
+            }
+
             Client.ErrorOccurred += OnClientErrorOccurred;
             Client.CacheStateChanged += OnClientCacheStateChanged;
             SetSubtitleDelaySecondsCommand.Execute(SubtitleDelaySeconds);
@@ -214,9 +235,8 @@ public sealed partial class PlayerViewModel
                 await Client.SetAudioExclusiveAsync(audioExclusive);
             }
 
-            // 临时诊断: OpenSSL lock != NULL 崩溃取证, 取完日志需还原为读取设置.
-            // 注意: ReadLocalSetting 会命中已持久化的旧值(Warn), 此处强制 Debug.
-            await Client.SetLogLevelAsync(MpvLogLevel.Debug);
+            var logLevel = SettingsToolkit.ReadLocalSetting(SettingNames.MpvLogLevel, MpvLogLevel.Warn);
+            await Client.SetLogLevelAsync(logLevel);
             await Client.UseIdleAsync(true);
             await Client.UseKeepOpenAsync(true);
             await Client.SetTlsVerifyAsync(false);

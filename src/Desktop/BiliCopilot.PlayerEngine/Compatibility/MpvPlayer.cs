@@ -1,6 +1,8 @@
 // Copyright (c) Bili Copilot. All rights reserved.
 // MpvPlayer mirror backed by libVLC. Resolves media via the host resolver and exposes
 // playback state through INotifyPropertyChanged (driven by a polling timer).
+// All property notifications, and therefore every UI binding update, are marshalled
+// to the UI thread captured at construction time (see Post()).
 
 using System;
 using System.ComponentModel;
@@ -24,14 +26,16 @@ public sealed class MpvPlayer : INotifyPropertyChanged, IAsyncDisposable, IDispo
 {
     private readonly MpvClient _client;
     private readonly ILogger? _logger;
+    private readonly SynchronizationContext? _uiContext;
     private IMpvMediaSourceResolver? _sourceResolver;
     private IMpvMediaHistoryResolver? _historyResolver;
     private IMpvMediaSubtitleResolver? _subtitleResolver;
     private MpvMediaSource? _currentSource;
     private readonly System.Timers.Timer _poller;
-    private readonly object _lock = new();
+    private readonly System.Timers.Timer _historyTimer;
     private bool _initialized;
     private bool _errorRaised;
+    private bool _disposed;
     private double _position;
     private double _duration;
     private double _volume = 100;
@@ -52,9 +56,11 @@ public sealed class MpvPlayer : INotifyPropertyChanged, IAsyncDisposable, IDispo
         _historyResolver = historyResolver;
         _subtitleResolver = subtitleResolver;
         _logger = logger;
-        _poller = new System.Timers.Timer(250);
+        _uiContext = SynchronizationContext.Current;
+        _poller = new System.Timers.Timer(250) { AutoReset = true };
         _poller.Elapsed += OnPoll;
-        _poller.AutoReset = true;
+        _historyTimer = new System.Timers.Timer(10000) { AutoReset = true };
+        _historyTimer.Elapsed += OnHistoryTimerElapsed;
     }
 
     public MpvClient Client => _client;
@@ -189,9 +195,10 @@ public sealed class MpvPlayer : INotifyPropertyChanged, IAsyncDisposable, IDispo
         {
             _initialized = true;
             _poller.Start();
+            _historyTimer.Start();
         }
 
-        IsPlaybackInitialized = true;
+        Post(() => IsPlaybackInitialized = true);
         return PlayInternalAsync(null);
     }
 
@@ -222,14 +229,32 @@ public sealed class MpvPlayer : INotifyPropertyChanged, IAsyncDisposable, IDispo
             _errorRaised = false;
             var source = await _sourceResolver.GetSourceAsync();
             _currentSource = source;
+
+            var options = source.Options;
+            if (position is > 0)
+            {
+                options.StartPosition = position.Value;
+            }
+            else if (_historyResolver is not null)
+            {
+                try
+                {
+                    var start = await _historyResolver.GetStartPositionAsync();
+                    if (start > 0)
+                    {
+                        options.StartPosition = start;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogWarning(ex, "读取播放进度失败");
+                }
+            }
+
             Title = source.Title;
             RaisePropertyChanged(nameof(Title));
 
-            await _client.PlayAsync(source.Url, source.Options);
-            if (position is > 0)
-            {
-                await _client.SetCurrentPositionAsync(position.Value);
-            }
+            await _client.PlayAsync(source.Url, options);
         }
         catch (Exception ex)
         {
@@ -239,70 +264,154 @@ public sealed class MpvPlayer : INotifyPropertyChanged, IAsyncDisposable, IDispo
     }
 
     public void RaisePropertyChanged([CallerMemberName] string? propertyName = null)
-        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        => Post(() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName)));
+
+    /// <summary>
+    /// Runs the given action on the UI thread that created this player. libVLC state is
+    /// polled from a timer thread, and WinUI bindings must only be notified on the UI thread.
+    /// </summary>
+    private void Post(Action action)
+    {
+        var context = _uiContext;
+        if (context is null || ReferenceEquals(SynchronizationContext.Current, context))
+        {
+            action();
+            return;
+        }
+
+        context.Post(_ => action(), null);
+    }
 
     private void OnPoll(object? sender, ElapsedEventArgs e)
     {
-        if (_client.IsDisposed)
+        if (_client.IsDisposed || _disposed)
         {
             return;
         }
 
+        int state;
+        long time;
+        long length;
+        float rate;
+        int volume;
+
         try
         {
-            var state = _client.GetState();
-            var time = _client.GetTime();
-            var length = _client.GetLength();
-            var rate = _client.GetRate();
-            var volume = _client.GetVolume();
-
-            lock (_lock)
-            {
-                var mapped = MapState(state);
-                UpdateState(mapped);
-
-                if (length > 0)
-                {
-                    var dur = length / 1000d;
-                    if (Math.Abs(dur - _duration) > 0.01)
-                    {
-                        _duration = dur;
-                        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Duration)));
-                    }
-                }
-
-                if (time >= 0)
-                {
-                    var pos = time / 1000d;
-                    if (Math.Abs(pos - _position) > 0.05)
-                    {
-                        _position = pos;
-                        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Position)));
-                    }
-                }
-
-                if (Math.Abs(rate - _playbackRate) > 0.001)
-                {
-                    _playbackRate = rate;
-                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(PlaybackRate)));
-                }
-
-                if (Math.Abs(volume - _volume) > 0.01)
-                {
-                    _volume = volume;
-                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Volume)));
-                }
-
-                if (state == NativeMethods.LIBVLC_ERROR && !_errorRaised)
-                {
-                    _errorRaised = true;
-                    _client.RaiseError(MpvError.LoadingFailed);
-                }
-            }
+            state = _client.GetState();
+            time = _client.GetTime();
+            length = _client.GetLength();
+            rate = _client.GetRate();
+            volume = _client.GetVolume();
         }
         catch
         {
-            // Poller must never throw into the timer.
+            return;
+        }
+
+        Post(() => ApplyPoll(state, time, length, rate, volume));
+    }
+
+    private void ApplyPoll(int state, long time, long length, float rate, int volume)
+    {
+        if (_client.IsDisposed || _disposed)
+        {
+            return;
+        }
+
+        var mapped = MapState(state);
+        UpdateState(mapped);
+
+        if (length > 0)
+        {
+            var duration = length / 1000d;
+            if (Math.Abs(duration - _duration) > 0.01)
+            {
+                _duration = duration;
+                RaisePropertyChanged(nameof(Duration));
+            }
+        }
+
+        if (time >= 0)
+        {
+            var position = time / 1000d;
+            if (Math.Abs(position - _position) > 0.05)
+            {
+                _position = position;
+                RaisePropertyChanged(nameof(Position));
+            }
+        }
+
+        if (Math.Abs(rate - _playbackRate) > 0.001)
+        {
+            _playbackRate = rate;
+            RaisePropertyChanged(nameof(PlaybackRate));
+        }
+
+        if (Math.Abs(volume - _volume) > 0.01)
+        {
+            _volume = volume;
+            RaisePropertyChanged(nameof(Volume));
+        }
+
+        // Fullscreen / compact overlay are owned by the window presenter in the host; the
+        // host only ever reads these properties (Commands call Client.Set*Async), so the
+        // state must be mirrored back here for CheckFullScreen/CheckCompactOverlay to fire.
+        var fullScreen = _client.GetFullScreenState();
+        if (_isFullScreen != fullScreen)
+        {
+            _isFullScreen = fullScreen;
+            RaisePropertyChanged(nameof(IsFullScreen));
+        }
+
+        var compactOverlay = _client.GetCompactOverlayState();
+        if (_isCompactOverlay != compactOverlay)
+        {
+            _isCompactOverlay = compactOverlay;
+            RaisePropertyChanged(nameof(IsCompactOverlay));
+        }
+
+        // The host's auto-play-next logic triggers on Position reaching Duration; libVLC can
+        // report 0 for Time once the media ends, so pin the position to the end there.
+        if (state == NativeMethods.LIBVLC_ENDED && _duration > 0 && _position < _duration - 0.5)
+        {
+            _position = _duration;
+            RaisePropertyChanged(nameof(Position));
+        }
+
+        if (state == NativeMethods.LIBVLC_ERROR && !_errorRaised)
+        {
+            _errorRaised = true;
+            _client.RaiseError(MpvError.LoadingFailed);
+        }
+    }
+
+    private void OnHistoryTimerElapsed(object? sender, ElapsedEventArgs e)
+    {
+        if (_historyResolver is null || _client.IsDisposed || _disposed)
+        {
+            return;
+        }
+
+        var position = _position;
+        var duration = _duration;
+        var state = PlaybackState;
+        if (duration <= 0 || IsLoading)
+        {
+            return;
+        }
+
+        _ = SaveHistoryAsync(position, duration, state, false);
+    }
+
+    private async Task SaveHistoryAsync(double position, double duration, MpvPlayerState state, bool isExiting)
+    {
+        try
+        {
+            await _historyResolver!.SaveHistoryAsync(position, duration, state, isExiting);
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "保存播放进度失败");
         }
     }
 
@@ -311,7 +420,7 @@ public sealed class MpvPlayer : INotifyPropertyChanged, IAsyncDisposable, IDispo
         if (PlaybackState != state)
         {
             PlaybackState = state;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(PlaybackState)));
+            RaisePropertyChanged(nameof(PlaybackState));
         }
 
         var playing = state == MpvPlayerState.Playing;
@@ -322,25 +431,25 @@ public sealed class MpvPlayer : INotifyPropertyChanged, IAsyncDisposable, IDispo
         if (IsPlaying != playing)
         {
             IsPlaying = playing;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsPlaying)));
+            RaisePropertyChanged(nameof(IsPlaying));
         }
 
         if (IsLoading != loading)
         {
             IsLoading = loading;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsLoading)));
+            RaisePropertyChanged(nameof(IsLoading));
         }
 
         if (IsBuffering != buffering)
         {
             IsBuffering = buffering;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsBuffering)));
+            RaisePropertyChanged(nameof(IsBuffering));
         }
 
         if (IsStopped != stopped)
         {
             IsStopped = stopped;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsStopped)));
+            RaisePropertyChanged(nameof(IsStopped));
         }
     }
 
@@ -362,7 +471,23 @@ public sealed class MpvPlayer : INotifyPropertyChanged, IAsyncDisposable, IDispo
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         _poller.Stop();
+        _poller.Elapsed -= OnPoll;
         _poller.Dispose();
+
+        _historyTimer.Stop();
+        _historyTimer.Elapsed -= OnHistoryTimerElapsed;
+        _historyTimer.Dispose();
+
+        if (_historyResolver is not null && _duration > 0)
+        {
+            _ = SaveHistoryAsync(_position, _duration, PlaybackState, true);
+        }
     }
 }

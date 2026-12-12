@@ -145,7 +145,11 @@ public sealed class MpvClient : IDisposable, IAsyncDisposable
         return Task.CompletedTask;
     }
 
-    public Task SetCompactOverlayStateAsync(bool isCompactOverlay) => Task.CompletedTask;
+    public Task SetCompactOverlayStateAsync(bool isCompactOverlay)
+    {
+        _engine.SetCompactOverlay(isCompactOverlay);
+        return Task.CompletedTask;
+    }
 
     public Task ToggleStatsOverlayAsync() => Task.CompletedTask;
 
@@ -166,6 +170,10 @@ public sealed class MpvClient : IDisposable, IAsyncDisposable
     internal float GetRate() => _engine.GetRate();
 
     internal int GetVolume() => _engine.GetVolume();
+
+    internal bool GetFullScreenState() => _engine.GetFullscreen();
+
+    internal bool GetCompactOverlayState() => _engine.GetCompactOverlay();
 
     internal void RaiseCacheState(MpvCacheStateEventArgs e) => CacheStateChanged?.Invoke(this, e);
 
